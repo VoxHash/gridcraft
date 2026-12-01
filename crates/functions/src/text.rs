@@ -562,6 +562,247 @@ fn bahttext(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     text_val(out)
 }
 
+// ---------------------------------------------------------------------------------------------
+// NUMBERTEXT — currency amounts in words (local fork; not Excel built-ins)
+//
+// Excel only ships BAHTTEXT for Thai Baht. NUMBERTEXT is USD-first and also covers EUR, GBP,
+// RUB, HKD, CNY (Yuan), MXN and JPY.
+
+const ES_UNIDADES: [&str; 29] = [
+    "UN", "DOS", "TRES", "CUATRO", "CINCO", "SEIS", "SIETE", "OCHO", "NUEVE", "DIEZ", "ONCE", "DOCE", "TRECE", "CATORCE", "QUINCE", "DIECISEIS",
+    "DIECISIETE", "DIECIOCHO", "DIECINUEVE", "VEINTE", "VEINTIUN", "VEINTIDOS", "VEINTITRES", "VEINTICUATRO", "VEINTICINCO", "VEINTISEIS",
+    "VEINTISIETE", "VEINTIOCHO", "VEINTINUEVE",
+];
+const ES_DECENAS: [&str; 9] = ["DIEZ", "VEINTE", "TREINTA", "CUARENTA", "CINCUENTA", "SESENTA", "SETENTA", "OCHENTA", "NOVENTA"];
+const ES_CENTENAS: [&str; 9] =
+    ["CIENTO", "DOSCIENTOS", "TRESCIENTOS", "CUATROCIENTOS", "QUINIENTOS", "SEISCIENTOS", "SETECIENTOS", "OCHOCIENTOS", "NOVECIENTOS"];
+
+const EN_ONES: [&str; 20] = [
+    "Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve", "Thirteen", "Fourteen", "Fifteen",
+    "Sixteen", "Seventeen", "Eighteen", "Nineteen",
+];
+const EN_TENS: [&str; 10] = ["", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety"];
+
+#[derive(Clone, Copy)]
+enum CurrencyKind {
+    /// Mexican peso layout (Spanish words, M.N. centavos).
+    Mxn,
+    /// English major/minor units (USD-first, also EUR / GBP / RUB / HKD / CNY).
+    English { major_one: &'static str, major_many: &'static str, minor_one: &'static str, minor_many: &'static str },
+    /// Yen: whole units only.
+    Jpy,
+}
+
+fn currency_kind(code: &str) -> R<CurrencyKind> {
+    match code.trim().to_ascii_uppercase().as_str() {
+        // USD is the primary / default currency for NUMBERTEXT.
+        "USD" | "US$" | "DOLLAR" | "DOLLARS" => {
+            Ok(CurrencyKind::English { major_one: "Dollar", major_many: "Dollars", minor_one: "Cent", minor_many: "Cents" })
+        }
+        "EUR" | "EURO" | "EUROS" => {
+            Ok(CurrencyKind::English { major_one: "Euro", major_many: "Euros", minor_one: "Cent", minor_many: "Cents" })
+        }
+        "GBP" | "UKP" | "POUND" | "POUNDS" | "STERLING" => {
+            Ok(CurrencyKind::English { major_one: "Pound", major_many: "Pounds", minor_one: "Penny", minor_many: "Pence" })
+        }
+        "RUB" | "RUR" | "RUBLE" | "RUBLES" | "ROUBLE" | "ROUBLES" => {
+            Ok(CurrencyKind::English { major_one: "Ruble", major_many: "Rubles", minor_one: "Kopek", minor_many: "Kopeks" })
+        }
+        "HKD" | "HK$" | "HKDOLLAR" | "HKDOLLARS" => {
+            Ok(CurrencyKind::English {
+                major_one: "Hong Kong Dollar",
+                major_many: "Hong Kong Dollars",
+                minor_one: "Cent",
+                minor_many: "Cents",
+            })
+        }
+        "CNY" | "RMB" | "YUAN" => {
+            Ok(CurrencyKind::English { major_one: "Yuan", major_many: "Yuan", minor_one: "Fen", minor_many: "Fen" })
+        }
+        "MXN" | "MXP" | "PESO" | "PESOS" => Ok(CurrencyKind::Mxn),
+        "JPY" | "YEN" => Ok(CurrencyKind::Jpy),
+        _ => Err(CellError::Value),
+    }
+}
+
+/// Spells 0..=999 in Title Case English (SpellNumber-style).
+fn english_under_1000(n: u64) -> String {
+    match n {
+        0 => String::new(),
+        1..=19 => EN_ONES[n as usize].to_string(),
+        20..=99 => {
+            let t = EN_TENS[(n / 10) as usize];
+            let o = n % 10;
+            if o == 0 { t.to_string() } else { format!("{t}-{}", EN_ONES[o as usize]) }
+        }
+        _ => {
+            let h = EN_ONES[(n / 100) as usize];
+            let rest = n % 100;
+            if rest == 0 { format!("{h} Hundred") } else { format!("{h} Hundred {}", english_under_1000(rest)) }
+        }
+    }
+}
+
+/// Spells a non-negative integer in English up to (but not including) 1e12.
+fn english_integer(mut n: u64) -> R<String> {
+    if n >= 1_000_000_000_000 {
+        return Err(CellError::Num);
+    }
+    if n == 0 {
+        return Ok(EN_ONES[0].to_string());
+    }
+    let scales: [(&str, u64); 4] = [("Billion", 1_000_000_000), ("Million", 1_000_000), ("Thousand", 1_000), ("", 1)];
+    let mut parts = Vec::new();
+    for (name, scale) in scales {
+        let chunk = n / scale;
+        if chunk > 0 {
+            let words = english_under_1000(chunk);
+            if name.is_empty() {
+                parts.push(words);
+            } else {
+                parts.push(format!("{words} {name}"));
+            }
+            n %= scale;
+        }
+    }
+    Ok(parts.join(" "))
+}
+
+/// Spells an absolute non-negative integer in Spanish hundreds-blocks (units / thousands /
+/// millions). Amounts at or above 1_000_000_000 are refused.
+fn es_integer(mut n: u64) -> R<String> {
+    if n >= 1_000_000_000 {
+        return Err(CellError::Num);
+    }
+    if n == 0 {
+        return Ok(String::new());
+    }
+    let mut out = String::new();
+    let mut block_no: u8 = 1;
+    while n > 0 {
+        let mut first = 0u8;
+        let mut second = 0u8;
+        let mut third = 0u8;
+        let mut block = String::new();
+        let mut zero_digits = 0u8;
+        for place in 1..=3 {
+            let digit = (n % 10) as u8;
+            if digit != 0 {
+                match place {
+                    1 => {
+                        block = format!(" {}", ES_UNIDADES[digit as usize - 1]);
+                        first = digit;
+                    }
+                    2 => {
+                        if digit <= 2 {
+                            let idx = (digit as usize * 10) + first as usize - 1;
+                            block = format!(" {}", ES_UNIDADES[idx]);
+                        } else {
+                            let y = if first != 0 { " Y" } else { "" };
+                            block = format!(" {}{}{}", ES_DECENAS[digit as usize - 1], y, block);
+                        }
+                        second = digit;
+                    }
+                    _ => {
+                        let word = if digit == 1 && first == 0 && second == 0 {
+                            "CIEN"
+                        } else {
+                            ES_CENTENAS[digit as usize - 1]
+                        };
+                        block = format!(" {word}{block}");
+                        third = digit;
+                    }
+                }
+            } else {
+                zero_digits += 1;
+            }
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        out = match block_no {
+            1 => block,
+            2 => {
+                let mil = if zero_digits == 3 { "" } else { " MIL" };
+                format!("{block}{mil}{out}")
+            }
+            3 => {
+                let mill = if first == 1 && second == 0 && third == 0 { " MILLON" } else { " MILLONES" };
+                format!("{block}{mill}{out}")
+            }
+            _ => return Err(CellError::Num),
+        };
+        block_no = block_no.saturating_add(1);
+    }
+    Ok(out)
+}
+
+fn format_mxn(x: f64) -> R<String> {
+    let whole = x.floor() as u64;
+    let centavos = ((x - whole as f64) * 100.0).round() as u32;
+    let words = es_integer(whole)?;
+    let unidad = if x > 1.0 { " PESOS " } else { " PESO " };
+    Ok(format!("({words}{unidad}{centavos:02}/100 M.N.)"))
+}
+
+fn format_english_currency(x: f64, major_one: &str, major_many: &str, minor_one: &str, minor_many: &str) -> R<String> {
+    let whole = x.floor() as u64;
+    let cents = ((x - whole as f64) * 100.0).round() as u64;
+    let major = english_integer(whole)?;
+    let major_unit = if whole == 1 { major_one } else { major_many };
+    if cents == 0 {
+        return Ok(format!("{major} {major_unit}"));
+    }
+    let minor = english_integer(cents)?;
+    let minor_unit = if cents == 1 { minor_one } else { minor_many };
+    if whole == 0 {
+        return Ok(format!("{minor} {minor_unit}"));
+    }
+    Ok(format!("{major} {major_unit} and {minor} {minor_unit}"))
+}
+
+fn format_jpy(x: f64) -> R<String> {
+    let whole = round_half_away(x, 0);
+    if !whole.is_finite() || whole < 0.0 {
+        return Err(CellError::Num);
+    }
+    let n = whole as u64;
+    let words = english_integer(n)?;
+    Ok(format!("{words} Yen"))
+}
+
+fn number_text_amount(x: f64, kind: CurrencyKind) -> R<String> {
+    if !x.is_finite() || x < 0.0 {
+        return Err(CellError::Num);
+    }
+    match kind {
+        CurrencyKind::Mxn => {
+            let x = round_half_away(x, 2);
+            format_mxn(x)
+        }
+        CurrencyKind::English { major_one, major_many, minor_one, minor_many } => {
+            let x = round_half_away(x, 2);
+            format_english_currency(x, major_one, major_many, minor_one, minor_many)
+        }
+        CurrencyKind::Jpy => format_jpy(x),
+    }
+}
+
+/// NUMBERTEXT(number, [currency]): amount in words. Defaults to USD; also EUR, GBP, RUB, HKD,
+/// CNY/Yuan, MXN and JPY (aliases accepted).
+fn numbertext(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
+    let x = num(a, 0)?;
+    let kind = if has(a, 1) { currency_kind(&text(a, 1)?)? } else { currency_kind("USD")? };
+    text_val(number_text_amount(x, kind)?)
+}
+
+/// PESOSMN(number): Mexican pesos in words with centavos. Same as `NUMBERTEXT(number, "MXN")`.
+fn pesosmn(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
+    let x = num(a, 0)?;
+    text_val(number_text_amount(x, CurrencyKind::Mxn)?)
+}
+
 fn t_fn(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     match scalar(arg(a, 0)?) {
         Value::Text(t) => Ok(Value::Text(t)),
@@ -1060,6 +1301,26 @@ pub(crate) fn specs() -> Vec<FnSpec> {
         f!("DOLLAR", 1, 2, Text, S, "DOLLAR(number, [decimals])", "Formats a number as currency text.", dollar),
         f!("USDOLLAR", 1, 2, Compatibility, S, "USDOLLAR(number, [decimals])", "Formats a number as currency text, like DOLLAR.", dollar),
         f!("BAHTTEXT", 1, 1, Text, S, "BAHTTEXT(number)", "Spells out a number in Thai words with Baht.", bahttext),
+        f!(
+            "NUMBERTEXT",
+            1,
+            2,
+            Text,
+            S,
+            "NUMBERTEXT(number, [currency])",
+            "Spells out a non-negative amount in words; defaults to USD (also EUR, GBP, RUB, HKD, CNY, MXN, JPY).",
+            numbertext
+        ),
+        f!(
+            "PESOSMN",
+            1,
+            1,
+            Text,
+            S,
+            "PESOSMN(number)",
+            "Spells out a non-negative amount in Mexican pesos and centavos (NUMBERTEXT MXN).",
+            pesosmn
+        ),
         f!("T", 1, 1, Text, S, "T(value)", "Returns the value if it is text, otherwise empty text.", t_fn),
         f!(
             "TEXTBEFORE",
@@ -1210,6 +1471,47 @@ mod tests {
         // Huge numbers give text (or #NUM! where rounding overflows), never a panic.
         assert!(matches!(bt(-1e300), Value::Text(_)));
         assert!(matches!(bt(f64::MAX), Value::Text(_) | Value::Error(CellError::Num)));
+    }
+
+    #[test]
+    fn pesosmn_matches_common_vba_udf() {
+        let p = |x: f64| ev("PESOSMN", vec![n(x)]);
+        is_text(p(0.0), "( PESO 00/100 M.N.)");
+        is_text(p(0.5), "( PESO 50/100 M.N.)");
+        is_text(p(1.0), "( UN PESO 00/100 M.N.)");
+        is_text(p(1.5), "( UN PESOS 50/100 M.N.)");
+        is_text(p(15.0), "( QUINCE PESOS 00/100 M.N.)");
+        is_text(p(21.0), "( VEINTIUN PESOS 00/100 M.N.)");
+        is_text(p(100.0), "( CIEN PESOS 00/100 M.N.)");
+        is_text(p(101.0), "( CIENTO UN PESOS 00/100 M.N.)");
+        is_text(p(115.0), "( CIENTO QUINCE PESOS 00/100 M.N.)");
+        is_text(p(1000.0), "( UN MIL PESOS 00/100 M.N.)");
+        is_text(p(2150.75), "( DOS MIL CIENTO CINCUENTA PESOS 75/100 M.N.)");
+        is_text(p(1_000_000.0), "( UN MILLON PESOS 00/100 M.N.)");
+        is_text(p(2_000_000.0), "( DOS MILLONES PESOS 00/100 M.N.)");
+        is_text(
+            p(1_234_567.89),
+            "( UN MILLON DOSCIENTOS TREINTA Y CUATRO MIL QUINIENTOS SESENTA Y SIETE PESOS 89/100 M.N.)",
+        );
+        is_text(ev("NUMBERTEXT", vec![n(2150.75), t("MXN")]), "( DOS MIL CIENTO CINCUENTA PESOS 75/100 M.N.)");
+        is_err(p(-1.0), CellError::Num);
+        is_err(ev("PESOSMN", vec![t("abc")]), CellError::Value);
+    }
+
+    #[test]
+    fn numbertext_multi_currency() {
+        // USD is primary: omitted currency spells dollars/cents.
+        is_text(ev("NUMBERTEXT", vec![n(25.37)]), "Twenty-Five Dollars and Thirty-Seven Cents");
+        is_text(ev("NUMBERTEXT", vec![n(25.37), t("USD")]), "Twenty-Five Dollars and Thirty-Seven Cents");
+        is_text(ev("NUMBERTEXT", vec![n(1.5), t("GBP")]), "One Pound and Fifty Pence");
+        is_text(ev("NUMBERTEXT", vec![n(100.5), t("EUR")]), "One Hundred Euros and Fifty Cents");
+        is_text(ev("NUMBERTEXT", vec![n(12.5), t("RUB")]), "Twelve Rubles and Fifty Kopeks");
+        is_text(ev("NUMBERTEXT", vec![n(12.5), t("HKD")]), "Twelve Hong Kong Dollars and Fifty Cents");
+        is_text(ev("NUMBERTEXT", vec![n(12.5), t("CNY")]), "Twelve Yuan and Fifty Fen");
+        is_text(ev("NUMBERTEXT", vec![n(12.5), t("YUAN")]), "Twelve Yuan and Fifty Fen");
+        is_text(ev("NUMBERTEXT", vec![n(10500.0), t("JPY")]), "Ten Thousand Five Hundred Yen");
+        is_text(ev("NUMBERTEXT", vec![n(2150.75), t("MXN")]), "( DOS MIL CIENTO CINCUENTA PESOS 75/100 M.N.)");
+        is_err(ev("NUMBERTEXT", vec![n(1.0), t("BTC")]), CellError::Value);
     }
 
     #[test]
